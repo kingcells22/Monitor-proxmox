@@ -1,8 +1,11 @@
 import os
+import re
 import logging
 import time
+import threading
 import requests
-from typing import Any, Dict, List, cast, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, List, Tuple, cast, Optional
 from fastapi import FastAPI, HTTPException, Request, Form, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -106,6 +109,27 @@ def get_proxmox(server_name: str) -> ProxmoxAPI:
 # --- Scheduler de alertas ---
 previous_status = {}
 last_telegram_update_id = None
+workloads_cache: Dict[str, Dict[str, Any]] = {}
+workloads_lock = threading.Lock()
+
+MAX_SEARCH_RESULTS = 15
+OS_LOOKUP_RESULT_LIMIT = 5
+
+PROXMOX_OSTYPE_LABELS = {
+    "l26": "Linux (kernel 2.6+)",
+    "l24": "Linux (kernel 2.4)",
+    "win11": "Windows 11 / Server 2022+",
+    "win10": "Windows 10 / Server 2016-2019",
+    "win8": "Windows 8 / 8.1 / Server 2012",
+    "win7": "Windows 7 / Server 2008 R2",
+    "w2k8": "Windows Vista / Server 2008",
+    "wvista": "Windows Vista",
+    "wxp": "Windows XP / Server 2003",
+    "w2k3": "Windows Server 2003",
+    "w2k": "Windows 2000",
+    "solaris": "Solaris",
+    "other": "Otro / No especificado",
+}
 
 def send_telegram_alert(message: str):
     logger.info("ALERTA TELEGRAM: Preparando envio...")
@@ -151,10 +175,362 @@ def send_telegram_alert(message: str):
 # =====================================================================
 # --- NUEVA FUNCIONALIDAD: PROCESAR COMANDOS DEL MENÚ DE TELEGRAM ---
 # =====================================================================
+def _sanitize_md_code(value: Any) -> str:
+    """Limpia texto para mostrarlo seguro dentro de comillas invertidas Markdown."""
+    text = str(value if value is not None else "-")
+    return text.replace("`", "'").replace("\r", " ").replace("\n", " ").strip() or "-"
+
+
+def _safe_vmid_sort_key(vmid: Any) -> int:
+    try:
+        return int(vmid)
+    except (TypeError, ValueError):
+        return 0
+
+
+def get_all_lxc(
+    proxmox: ProxmoxAPI,
+    nodes: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
+    """Obtiene los contenedores LXC (CTs) de los nodos del servidor sin afectar el flujo principal."""
+    cts_list: List[Dict[str, Any]] = []
+    node_items = nodes if nodes is not None else get_all_nodes(proxmox)
+    for node in node_items:
+        node_name = node.get("node")
+        if not node_name:
+            continue
+        try:
+            cts = cast(List[Dict[str, Any]], proxmox.nodes(node_name).lxc.get())  # type: ignore
+            if not isinstance(cts, list):
+                continue
+            for ct in cts:
+                cts_list.append({
+                    "server": None,
+                    "type": "CT",
+                    "node": node_name,
+                    "vmid": ct.get("vmid"),
+                    "name": ct.get("name"),
+                    "status": ct.get("status"),
+                })
+        except Exception as ct_error:
+            logger.debug(f"No se pudieron consultar CTs LXC en nodo {node_name}: {ct_error}")
+    return cts_list
+
+
+def _build_server_workloads(
+    server_name: str,
+    proxmox: ProxmoxAPI,
+    nodes: List[Dict[str, Any]],
+    vms: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Combina VMs QEMU y contenedores LXC de un servidor en un formato uniforme de búsqueda."""
+    items: List[Dict[str, Any]] = []
+    for vm in vms:
+        items.append({
+            "server": server_name,
+            "type": "VM",
+            "node": vm.get("node"),
+            "vmid": vm.get("vmid"),
+            "name": vm.get("name"),
+            "status": vm.get("status"),
+        })
+    for ct in get_all_lxc(proxmox, nodes=nodes):
+        ct["server"] = server_name
+        items.append(ct)
+    return items
+
+
+def _set_server_workloads_cache(server_name: str, items: List[Dict[str, Any]]) -> None:
+    with workloads_lock:
+        workloads_cache[server_name] = {
+            "items": [dict(item) for item in items],
+            "updated_at": time.time(),
+        }
+
+
+def _refresh_server_cache_safe(
+    server_name: str,
+    proxmox: ProxmoxAPI,
+    nodes: List[Dict[str, Any]],
+    vms: List[Dict[str, Any]]
+) -> None:
+    """Actualiza el caché de búsqueda sin permitir nunca que un error interrumpa monitor_events."""
+    try:
+        items = _build_server_workloads(server_name, proxmox, nodes, vms)
+        _set_server_workloads_cache(server_name, items)
+    except Exception as cache_error:
+        logger.warning(f"No se pudo actualizar caché de búsqueda para {server_name}: {cache_error}")
+
+
+def _get_workload_os_info(proxmox: ProxmoxAPI, item: Dict[str, Any]) -> str:
+    """Obtiene el SO real (Guest Agent si aplica) o el tipo configurado en Proxmox."""
+    node = item.get("node")
+    vmid = item.get("vmid")
+    wtype = item.get("type", "VM")
+    status = item.get("status")
+
+    if not node or vmid is None:
+        return "No disponible"
+
+    if wtype == "VM":
+        if status == "running":
+            try:
+                agent_resp = proxmox.nodes(node).qemu(vmid).agent("get-osinfo").get()
+                if isinstance(agent_resp, dict):
+                    os_data = agent_resp.get("result", agent_resp)
+                    if isinstance(os_data, dict):
+                        pretty = os_data.get("pretty-name")
+                        if pretty:
+                            return str(pretty)
+                        name = os_data.get("name")
+                        version = os_data.get("version") or os_data.get("version-id")
+                        if name and version:
+                            return f"{name} {version}"
+                        if name:
+                            return str(name)
+            except Exception as agent_err:
+                logger.debug(f"Guest Agent no disponible para VM {vmid} en {node}: {agent_err}")
+
+        try:
+            cfg = proxmox.nodes(node).qemu(vmid).config.get()
+            if isinstance(cfg, dict):
+                ostype = cfg.get("ostype")
+                if ostype:
+                    label = PROXMOX_OSTYPE_LABELS.get(str(ostype))
+                    return f"{label} ({ostype})" if label else str(ostype)
+        except Exception as cfg_err:
+            logger.debug(f"No se pudo leer config de VM {vmid} en {node}: {cfg_err}")
+
+    elif wtype == "CT":
+        try:
+            cfg = proxmox.nodes(node).lxc(vmid).config.get()
+            if isinstance(cfg, dict):
+                ostype = cfg.get("ostype")
+                if ostype:
+                    return f"Linux Container ({ostype})"
+            return "Linux Container (LXC)"
+        except Exception as cfg_err:
+            logger.debug(f"No se pudo leer config de CT {vmid} en {node}: {cfg_err}")
+
+    return "No disponible"
+
+
+def _fetch_server_workloads_live(
+    server_name: str
+) -> Tuple[Optional[ProxmoxAPI], Optional[List[Dict[str, Any]]]]:
+    """Consulta en vivo las VMs y CTs de un servidor y refresca su caché."""
+    try:
+        proxmox = get_proxmox(server_name)
+        nodes = get_all_nodes(proxmox)
+        vms = get_all_vms(proxmox)
+        items = _build_server_workloads(server_name, proxmox, nodes, vms)
+        _set_server_workloads_cache(server_name, items)
+        return proxmox, items
+    except Exception as e:
+        logger.warning(f"Consulta en vivo fallida para servidor {server_name} durante búsqueda: {e}")
+        return None, None
+
+
+def _match_items(items: List[Dict[str, Any]], needle: str) -> List[Dict[str, Any]]:
+    return [
+        dict(item)
+        for item in items
+        if needle in (item.get("name") or "").lower()
+    ]
+
+
+def _scan_servers_parallel(
+    server_names: List[str],
+    needle: str
+) -> Tuple[Dict[str, ProxmoxAPI], List[Dict[str, Any]], List[str]]:
+    """Escanea en paralelo los servidores indicados y retorna handles vivos, coincidencias y fallos."""
+    live_handles: Dict[str, ProxmoxAPI] = {}
+    matches: List[Dict[str, Any]] = []
+    failed_servers: List[str] = []
+
+    if not server_names:
+        return live_handles, matches, failed_servers
+
+    with ThreadPoolExecutor(max_workers=max(1, min(len(server_names), 6))) as executor:
+        futures = {
+            executor.submit(_fetch_server_workloads_live, srv): srv
+            for srv in server_names
+        }
+        for future in as_completed(futures):
+            srv = futures[future]
+            proxmox, live_items = future.result()
+            if proxmox is not None and live_items is not None:
+                live_handles[srv] = proxmox
+                for m in _match_items(live_items, needle):
+                    m["from_cache"] = False
+                    matches.append(m)
+            else:
+                failed_servers.append(srv)
+
+    return live_handles, matches, failed_servers
+
+
+def search_workloads(query: str) -> Dict[str, Any]:
+    """Busca VMs/CTs por nombre (parcial, sin distinguir mayúsculas/minúsculas)."""
+    query_clean = query.strip()
+    needle = query_clean.lower()
+
+    with workloads_lock:
+        cache_snapshot = {
+            srv: list(data.get("items", []))
+            for srv, data in workloads_cache.items()
+        }
+
+    cached_matches_by_server: Dict[str, List[Dict[str, Any]]] = {}
+    for srv, items in cache_snapshot.items():
+        found = _match_items(items, needle)
+        if found:
+            cached_matches_by_server[srv] = found
+
+    live_handles: Dict[str, ProxmoxAPI] = {}
+    final_matches: List[Dict[str, Any]] = []
+    unreachable_servers: List[str] = []
+
+    if cached_matches_by_server:
+        target_servers = list(cached_matches_by_server.keys())
+        live_handles, final_matches, failed_servers = _scan_servers_parallel(target_servers, needle)
+        for srv in failed_servers:
+            unreachable_servers.append(srv)
+            for m in cached_matches_by_server[srv]:
+                m["from_cache"] = True
+                final_matches.append(m)
+    else:
+        known_down = {
+            s["name"]
+            for s in PROXMOX_SERVERS
+            if previous_status.get(f"conn_status_{s['name']}") == "down"
+        }
+        servers_to_scan = [
+            s["name"]
+            for s in PROXMOX_SERVERS
+            if s["name"] not in known_down
+        ]
+        unreachable_servers.extend(sorted(known_down))
+        live_handles, final_matches, failed_servers = _scan_servers_parallel(servers_to_scan, needle)
+        unreachable_servers.extend(failed_servers)
+
+    final_matches.sort(
+        key=lambda m: (
+            0 if (m.get("name") or "").lower() == needle else (
+                1 if (m.get("name") or "").lower().startswith(needle) else 2
+            ),
+            (m.get("name") or "").lower(),
+            str(m.get("server") or ""),
+            str(m.get("node") or ""),
+            _safe_vmid_sort_key(m.get("vmid")),
+        )
+    )
+
+    total_matches = len(final_matches)
+    os_checked = False
+    if 1 <= total_matches <= OS_LOOKUP_RESULT_LIMIT:
+        os_checked = True
+        for item in final_matches:
+            px = live_handles.get(str(item.get("server")))
+            if px is not None:
+                item["os"] = _get_workload_os_info(px, item)
+            else:
+                item["os"] = "No disponible (servidor sin respuesta en vivo)"
+
+    return {
+        "matches": final_matches[:MAX_SEARCH_RESULTS],
+        "total": total_matches,
+        "os_checked": os_checked,
+        "unreachable_servers": sorted(set(unreachable_servers)),
+    }
+
+
+def _format_search_results(query: str, result: Dict[str, Any]) -> str:
+    safe_query = _sanitize_md_code(query)
+    matches = result.get("matches", [])
+    total = result.get("total", 0)
+    os_checked = result.get("os_checked", False)
+    unreachable_servers = result.get("unreachable_servers", [])
+
+    if total == 0:
+        msg = f"🔍 No se encontró ninguna VM o CT que coincida con `{safe_query}`."
+        if unreachable_servers:
+            offline_str = ", ".join(f"`{_sanitize_md_code(s)}`" for s in unreachable_servers)
+            msg += f"\n\n⚠️ Servidores sin conexión en este momento: {offline_str}"
+        return msg
+
+    etiqueta = "coincidencia" if total == 1 else "coincidencias"
+    lines = [f"🔍 *Resultados para* `{safe_query}` *({total} {etiqueta}):*\n"]
+
+    for item in matches:
+        status_raw = str(item.get("status") or "desconocido")
+        if status_raw == "running":
+            status_icon = "🟢"
+        elif status_raw == "stopped":
+            status_icon = "🔴"
+        else:
+            status_icon = "🟡"
+
+        wtype = _sanitize_md_code(item.get("type", "VM"))
+        name = _sanitize_md_code(item.get("name"))
+        server = _sanitize_md_code(item.get("server"))
+        node = _sanitize_md_code(item.get("node"))
+        vmid = _sanitize_md_code(item.get("vmid"))
+        status = _sanitize_md_code(status_raw)
+
+        lines.append(f"• *Tipo:* `{wtype}` | *Nombre:* `{name}`")
+        lines.append(f"  *Servidor:* `{server}` | *Nodo padre:* `{node}`")
+        lines.append(f"  *ID:* `{vmid}` | *Estado:* {status_icon} `{status}`")
+        if os_checked and item.get("os"):
+            lines.append(f"  *SO:* `{_sanitize_md_code(item.get('os'))}`")
+        if item.get("from_cache"):
+            lines.append("  _Estado tomado de caché (sin respuesta en vivo)._")
+        lines.append("")
+
+    if total > len(matches):
+        lines.append(
+            f"_Mostrando {len(matches)} de {total} coincidencias. Escribe un nombre más específico para ver el SO de cada una._"
+        )
+    elif not os_checked and total > OS_LOOKUP_RESULT_LIMIT:
+        lines.append(
+            f"_Escribe un nombre más específico (hasta {OS_LOOKUP_RESULT_LIMIT} resultados) para consultar también el SO._"
+        )
+
+    return "\n".join(lines).strip()
+
+
+def handle_vm_search(query: str) -> None:
+    """Ejecuta la búsqueda de VM/CT en segundo plano y responde en Telegram."""
+    try:
+        with workloads_lock:
+            cache_empty = len(workloads_cache) == 0
+        if cache_empty:
+            send_telegram_alert(f"⏳ Buscando `{_sanitize_md_code(query)}` en los servidores Proxmox...")
+        result = search_workloads(query)
+        send_telegram_alert(_format_search_results(query, result))
+    except Exception as e:
+        logger.error(f"Error ejecutando búsqueda de VM '{query}': {e}")
+        send_telegram_alert("❌ Ocurrió un error al consultar la VM. Revisa los logs del monitor.")
+
+
+def _dispatch_vm_search(term: str) -> None:
+    """Valida la longitud mínima de búsqueda y la lanza en un hilo sin bloquear el polling."""
+    if len(term) < 2:
+        send_telegram_alert("🔎 Escribe al menos 2 caracteres del nombre de la VM.")
+        return
+    threading.Thread(
+        target=handle_vm_search,
+        args=(term,),
+        daemon=True
+    ).start()
+
+
 def poll_telegram_commands():
-    """Lee silenciosamente si apretaste algún botón en Telegram"""
+    """Lee silenciosamente si apretaste algún botón o escribiste un comando en Telegram"""
     global last_telegram_update_id
     token = TELEGRAM_BOT_TOKEN
+    if not token or not TELEGRAM_CHAT_ID:
+        return
     url = f"https://api.telegram.org/bot{token}/getUpdates"
     params = {"timeout": 3}
     if last_telegram_update_id:
@@ -167,9 +543,12 @@ def poll_telegram_commands():
             
         for update in resp.json().get("result", []):
             last_telegram_update_id = update["update_id"]
-            message = update.get("message", {})
-            text = message.get("text", "").strip()
-            chat_id = str(message.get("chat", {}).get("id"))
+            message = update.get("message") or {}
+            text = (message.get("text") or "").strip()
+            chat_id = str((message.get("chat") or {}).get("id"))
+
+            if not text:
+                continue
 
             # Solo responde a tu Chat ID por seguridad
             if chat_id == TELEGRAM_CHAT_ID:
@@ -202,6 +581,7 @@ def poll_telegram_commands():
                         px = get_proxmox(target)
                         nodes = get_all_nodes(px)
                         vms = get_all_vms(px)
+                        _refresh_server_cache_safe(target, px, nodes, vms)
 
                         summary = f"📊 *Reporte instantáneo de {target.upper()}*\n\n*Nodos:*\n"
                         for n in nodes:
@@ -212,6 +592,19 @@ def poll_telegram_commands():
                         send_telegram_alert(summary)
                     except Exception as e:
                         send_telegram_alert(f"❌ Error al consultar `{target}`. Asegúrate de que está encendido y tiene red.")
+
+                elif re.match(r"^/buscar(@\S+)?(\s+.*)?$", text, re.DOTALL):
+                    search_term = re.sub(r"^/buscar(@\S+)?", "", text, count=1).strip()
+                    if not search_term:
+                        send_telegram_alert(
+                            "🔎 Escribe el nombre de la VM que quieres buscar.\n"
+                            "Ejemplo: `/buscar factura` o escribe directamente `factura`."
+                        )
+                    else:
+                        _dispatch_vm_search(search_term)
+
+                elif not text.startswith("/"):
+                    _dispatch_vm_search(text)
     except Exception:
         pass # Ignoramos errores de red momentáneos para no hacer spam en los logs
 
@@ -242,6 +635,7 @@ def monitor_events():
             proxmox = get_proxmox(server["name"])
             nodes = get_all_nodes(proxmox)
             vms = get_all_vms(proxmox)
+            _refresh_server_cache_safe(server["name"], proxmox, nodes, vms)
             
             # --- LOGICA DE RECUPERACION DE RED ---
             if previous_status.get(conn_key) == "down":

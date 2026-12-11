@@ -354,6 +354,94 @@ def _get_workload_os_info(proxmox: ProxmoxAPI, item: Dict[str, Any]) -> str:
 
     return "No disponible"
 
+def _extract_valid_ips(interfaces: Any) -> str:
+    """Extrae y formatea IPs útiles (priorizando IPv4) de respuestas QEMU o LXC."""
+    if not isinstance(interfaces, list):
+        return ""
+
+    ipv4_list: List[str] = []
+    ipv6_list: List[str] = []
+    seen: set[str] = set()
+
+    for iface in interfaces:
+        if not isinstance(iface, dict):
+            continue
+        iface_name = str(iface.get("name") or "").strip()
+        if iface_name in ("lo", "lo0") or iface_name.lower().startswith(("loopback", "veth")):
+            continue
+
+        candidates: List[tuple[str, str]] = []
+
+        # Formato estándar QEMU Guest Agent y LXC modernos
+        for ip_info in iface.get("ip-addresses") or []:
+            if not isinstance(ip_info, dict):
+                continue
+            addr = str(ip_info.get("ip-address") or "").split("/")[0].strip()
+            addr_type = str(ip_info.get("ip-address-type") or "").lower()
+            if addr:
+                candidates.append((addr, addr_type))
+
+        # Formato clásico de LXC (inet / inet6 con máscara CIDR)
+        if iface.get("inet"):
+            candidates.append((str(iface["inet"]).split("/")[0].strip(), "ipv4"))
+        if iface.get("inet6"):
+            candidates.append((str(iface["inet6"]).split("/")[0].strip(), "ipv6"))
+
+        for addr, addr_type in candidates:
+            if not addr or addr in seen:
+                continue
+            if addr.startswith(("127.", "169.254.", "fe80:", "::1")):
+                continue
+            seen.add(addr)
+            label = f"{addr} ({iface_name})" if iface_name else addr
+            if addr_type == "ipv4" or ("." in addr and ":" not in addr):
+                ipv4_list.append(label)
+            else:
+                ipv6_list.append(label)
+
+    if ipv4_list:
+        return ", ".join(ipv4_list)
+    if ipv6_list:
+        return ", ".join(ipv6_list)
+    return ""
+
+
+def _get_workload_ip_info(proxmox: ProxmoxAPI, item: Dict[str, Any]) -> str:
+    """Obtiene la IP asignada de una VM (QEMU Guest Agent) o CT (LXC interfaces)."""
+    wtype = str(item.get("type") or "VM").strip().lower()
+    is_ct = wtype in ("ct", "lxc")
+    status_raw = str(item.get("status") or "").strip().lower()
+
+    if status_raw != "running":
+        return "No disponible (CT apagado)" if is_ct else "No disponible (VM apagada)"
+
+    node_name = str(item.get("node") or "").strip()
+    try:
+        vmid = int(item.get("vmid"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "No disponible"
+
+    if not node_name:
+        return "No disponible"
+
+    if is_ct:
+        try:
+            interfaces = proxmox.nodes(node_name).lxc(vmid).interfaces.get()
+            ips = _extract_valid_ips(interfaces)
+            return ips if ips else "Sin IP asignada en el CT"
+        except Exception as e:
+            logger.info(f"No se pudieron obtener interfaces LXC para CT {vmid} en {node_name}: {e}")
+            return "IP no disponible en este CT o nodo Proxmox"
+
+    try:
+        response = proxmox.nodes(node_name).qemu(vmid).agent("network-get-interfaces").get()
+        interfaces = response.get("result", []) if isinstance(response, dict) else response
+        ips = _extract_valid_ips(interfaces)
+        return ips if ips else "QEMU Guest Agent activo, sin IP asignada"
+    except Exception as e:
+        logger.info(f"QEMU Guest Agent no disponible para VM {vmid} en {node_name}: {e}")
+        return "QEMU Guest Agent no disponible en esta máquina o nodo Proxmox"
+
 
 def _fetch_server_workloads_live(
     server_name: str
@@ -474,8 +562,10 @@ def search_workloads(query: str) -> Dict[str, Any]:
             px = live_handles.get(str(item.get("server")))
             if px is not None:
                 item["os"] = _get_workload_os_info(px, item)
+                item["ip"] = _get_workload_ip_info(px, item)
             else:
                 item["os"] = "No disponible (servidor sin respuesta en vivo)"
+                item["ip"] = "No disponible (servidor sin respuesta en vivo)"
 
     return {
         "matches": final_matches[:MAX_SEARCH_RESULTS],
@@ -523,17 +613,19 @@ def _format_search_results(query: str, result: Dict[str, Any]) -> str:
         lines.append(f"  *ID:* `{vmid}` | *Estado:* {status_icon} `{status}`")
         if os_checked and item.get("os"):
             lines.append(f"  *SO:* `{_sanitize_md_code(item.get('os'))}`")
+        if os_checked and item.get("ip"):
+            lines.append(f"  *IP:* `{_sanitize_md_code(item.get('ip'))}`")
         if item.get("from_cache"):
             lines.append("  _Estado tomado de caché (sin respuesta en vivo)._")
         lines.append("")
 
     if total > len(matches):
         lines.append(
-            f"_Mostrando {len(matches)} de {total} coincidencias. Escribe un nombre más específico para ver el SO de cada una._"
+            f"_Mostrando {len(matches)} de {total} coincidencias. Escribe un nombre más específico para ver el SO y la IP de cada una._"
         )
     elif not os_checked and total > OS_LOOKUP_RESULT_LIMIT:
         lines.append(
-            f"_Escribe un nombre más específico (hasta {OS_LOOKUP_RESULT_LIMIT} resultados) para consultar también el SO._"
+            f"_Escribe un nombre más específico (hasta {OS_LOOKUP_RESULT_LIMIT} resultados) para consultar también el SO y la IP._"
         )
 
     return "\n".join(lines).strip()
@@ -782,6 +874,45 @@ def get_all_vms(proxmox: ProxmoxAPI) -> List[Dict[str, Any]]:
         except Exception as node_error:
             logger.warning(f"Error obteniendo VMs del nodo {node_name}: {node_error}")
     return vms_list
+
+def get_vm_ip_addresses(proxmox: ProxmoxAPI, node_name: str, vmid: int, vm_status: str) -> str:
+    """Consulta las IPs asignadas vía QEMU Guest Agent con manejo seguro de errores."""
+    if vm_status != "running":
+        return "QEMU Guest Agent no disponible (VM apagada)"
+
+    try:
+        response = proxmox.nodes(node_name).qemu(vmid).agent("network-get-interfaces").get()
+        interfaces = response.get("result", []) if isinstance(response, dict) else []
+
+        ipv4_list: List[str] = []
+        ipv6_list: List[str] = []
+
+        for iface in interfaces:
+            iface_name = str(iface.get("name", ""))
+            if iface_name in ("lo", "lo0") or iface_name.lower().startswith(("loopback", "veth")):
+                continue
+
+            for ip_info in iface.get("ip-addresses", []):
+                ip_addr = str(ip_info.get("ip-address", ""))
+                ip_type = ip_info.get("ip-address-type", "")
+
+                if not ip_addr or ip_addr.startswith(("127.", "169.254.", "fe80:", "::1")):
+                    continue
+
+                if ip_type == "ipv4":
+                    ipv4_list.append(f"{ip_addr} ({iface_name})")
+                elif ip_type == "ipv6":
+                    ipv6_list.append(f"{ip_addr} ({iface_name})")
+
+        if ipv4_list:
+            return ", ".join(ipv4_list)
+        if ipv6_list:
+            return ", ".join(ipv6_list)
+        return "QEMU Guest Agent activo, pero sin IP asignada"
+
+    except Exception as e:
+        logger.info(f"QEMU Guest Agent no disponible para VM {vmid} en {node_name}: {e}")
+        return "QEMU Guest Agent no disponible en esta máquina o nodo Proxmox"
 
 @app.get("/login", response_class=HTMLResponse)
 async def login_form(request: Request):

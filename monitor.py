@@ -79,6 +79,46 @@ PROXMOX_SERVERS = [
         "password": os.getenv("GESTION_PASS"),
         "verify_ssl": False
     },
+    {
+        "name": "proxmoxpub",
+        "host": os.getenv("PROXMOXPUB_HOST"),
+        "port": int(os.getenv("PROXMOXPUB_PORT")),
+        "user": os.getenv("PROXMOXPUB_USER"),
+        "password": os.getenv("PROXMOXPUB_PASS"),
+        "verify_ssl": False
+    },
+    {
+        "name": "proxmoxvacon",
+        "host": os.getenv("PROXMOXVACON_HOST"),
+        "port": int(os.getenv("PROXMOXVACON_PORT")),
+        "user": os.getenv("PROXMOXVACON_USER"),
+        "password": os.getenv("PROXMOXVACON_PASS"),
+        "verify_ssl": False
+    },
+    {
+        "name": "proxmoxva",
+        "host": os.getenv("PROXMOXVA_HOST"),
+        "port": int(os.getenv("PROXMOXVA_PORT")),
+        "user": os.getenv("PROXMOXVA_USER"),
+        "password": os.getenv("PROXMOXVA_PASS"),
+        "verify_ssl": False
+    },
+    {
+        "name": "proxmoxvaes",
+        "host": os.getenv("PROXMOXVAES_HOST"),
+        "port": int(os.getenv("PROXMOXVAES_PORT")),
+        "user": os.getenv("PROXMOXVAES_USER"),
+        "password": os.getenv("PROXMOXVAES_PASS"),
+        "verify_ssl": False
+    },
+    {
+        "name": "proxmoxar",
+        "host": os.getenv("PROXMOXAR_HOST"),
+        "port": int(os.getenv("PROXMOXAR_PORT")),
+        "user": os.getenv("PROXMOXAR_USER"),
+        "password": os.getenv("PROXMOXAR_PASS"),
+        "verify_ssl": False
+    },
 ]
 
 def get_server_config(server_name: str) -> Optional[Dict[str, Any]]:
